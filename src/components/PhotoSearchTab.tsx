@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import type { Student, ClassCounts } from '../types';
 
 interface PhotoSearchTabProps {
@@ -15,6 +15,22 @@ export const PhotoSearchTab: React.FC<PhotoSearchTabProps> = ({
   const [selectedClass, setSelectedClass] = useState<number>(1);
   const [selectedStudent, setSelectedStudent] = useState<Student | null>(null);
   const [isDownloading, setIsDownloading] = useState(false);
+
+  // 🎯 모바일 키패드 모드: 기본은 'numeric'(숫자 우선), 전환 시 'text'(문자/한글)
+  const [mobileInputMode, setMobileInputMode] = useState<'numeric' | 'text'>('numeric');
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  // 🎯 키패드 모드 토글 (숫자 ↔ 한글/문자)
+  const toggleMobileInputMode = () => {
+    const nextMode = mobileInputMode === 'numeric' ? 'text' : 'numeric';
+    setMobileInputMode(nextMode);
+    setTimeout(() => {
+      if (searchInputRef.current) {
+        searchInputRef.current.blur();
+        searchInputRef.current.focus();
+      }
+    }, 50);
+  };
 
   // 🎯 결번 학생 판별 헬퍼 함수
   const isAbsentStudent = (student: Student) => {
@@ -128,32 +144,57 @@ export const PhotoSearchTab: React.FC<PhotoSearchTabProps> = ({
 
   return (
     <div className="max-w-7xl mx-auto flex flex-col h-[calc(100vh-110px)] overflow-hidden">
-      
+
       <div className="no-print bg-white border border-slate-200 rounded-3xl p-4 md:p-6 shadow-sm space-y-3 shrink-0 mb-3 md:mb-4">
         <div className="flex flex-col md:flex-row justify-between items-stretch md:items-center gap-3 border-b border-slate-100 pb-3">
           <div className="w-full md:w-auto flex-1 max-w-md relative">
             <label className="block text-xs font-bold text-slate-500 mb-1">
-              🔍 학생 사진 검색 (이름 또는 학번)
+              🔍 학생 사진 검색 (학번 또는 이름)
             </label>
-            <div className="relative">
+            <div className="relative flex items-center">
               <input
+                ref={searchInputRef}
                 type="text"
-                placeholder="예: 홍길동 또는 10101"
+                inputMode={mobileInputMode}
+                autoComplete="off"
+                autoCorrect="off"
+                spellCheck="false"
+                placeholder={mobileInputMode === 'numeric' ? '학번 입력 (예: 10101)' : '이름 입력 (예: 홍길동)'}
                 value={searchQuery}
                 onChange={(e) => {
                   setSelectedStudent(null);
                   setSearchQuery(e.target.value);
                 }}
-                className="w-full bg-slate-50 border-2 border-emerald-300 rounded-2xl px-3.5 py-2 text-xs md:text-sm font-bold focus:outline-none focus:border-emerald-500 shadow-inner"
+                className={`w-full bg-slate-50 border-2 border-emerald-300 rounded-2xl pl-3.5 ${searchQuery ? 'pr-24' : 'pr-16'} py-2 text-xs md:text-sm font-bold focus:outline-none focus:border-emerald-500 shadow-inner`}
               />
-              {searchQuery && (
+
+              <div className="absolute right-2 flex items-center gap-1.5 z-10">
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      searchInputRef.current?.focus();
+                    }}
+                    className="text-xs bg-slate-200 hover:bg-slate-300 text-slate-600 font-bold w-5 h-5 rounded-full flex items-center justify-center cursor-pointer"
+                    title="검색어 지우기"
+                  >
+                    ✕
+                  </button>
+                )}
+
                 <button
-                  onClick={() => setSearchQuery('')}
-                  className="absolute right-3 top-2 text-xs bg-slate-200 hover:bg-slate-300 text-slate-600 font-bold w-5 h-5 rounded-full cursor-pointer"
+                  type="button"
+                  onClick={toggleMobileInputMode}
+                  className={`px-2 py-1 rounded-lg text-[10px] font-black transition-all border cursor-pointer ${mobileInputMode === 'numeric'
+                      ? 'bg-emerald-100 text-emerald-800 border-emerald-300 hover:bg-emerald-200'
+                      : 'bg-blue-100 text-blue-800 border-blue-300 hover:bg-blue-200'
+                    }`}
+                  title="클릭하여 숫자 키패드 / 문자 키패드 전환"
                 >
-                  ✕
+                  {mobileInputMode === 'numeric' ? '🔢 123' : '🔤 가'}
                 </button>
-              )}
+              </div>
             </div>
           </div>
 
@@ -182,11 +223,10 @@ export const PhotoSearchTab: React.FC<PhotoSearchTabProps> = ({
                 <button
                   key={g}
                   onClick={() => setSelectedGrade(g)}
-                  className={`px-3.5 py-1 rounded-xl font-bold text-xs transition-all cursor-pointer ${
-                    selectedGrade === g
+                  className={`px-3.5 py-1 rounded-xl font-bold text-xs transition-all cursor-pointer ${selectedGrade === g
                       ? 'bg-emerald-600 text-white shadow'
                       : 'text-slate-600 hover:text-slate-900'
-                  }`}
+                    }`}
                 >
                   {g}학년
                 </button>
@@ -198,11 +238,10 @@ export const PhotoSearchTab: React.FC<PhotoSearchTabProps> = ({
                 <button
                   key={c}
                   onClick={() => setSelectedClass(c)}
-                  className={`px-2.5 py-1 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer ${
-                    selectedClass === c
+                  className={`px-2.5 py-1 rounded-xl text-xs font-bold transition-all shrink-0 cursor-pointer ${selectedClass === c
                       ? 'bg-slate-900 text-white shadow'
                       : 'bg-slate-50 text-slate-600 hover:bg-slate-200 border border-slate-200'
-                  }`}
+                    }`}
                 >
                   {c}반
                 </button>
@@ -239,11 +278,10 @@ export const PhotoSearchTab: React.FC<PhotoSearchTabProps> = ({
               <div
                 key={st.id}
                 onClick={() => setSelectedStudent(st)}
-                className={`bg-white border rounded-2xl md:rounded-3xl p-2.5 md:p-3.5 text-center space-y-1.5 cursor-pointer transition-all hover:shadow-lg relative group print-card ${
-                  selectedStudent?.id === st.id
+                className={`bg-white border rounded-2xl md:rounded-3xl p-2.5 md:p-3.5 text-center space-y-1.5 cursor-pointer transition-all hover:shadow-lg relative group print-card ${selectedStudent?.id === st.id
                     ? 'ring-2 ring-emerald-500 border-emerald-500 shadow-md scale-102'
                     : 'border-slate-200 hover:border-emerald-300'
-                }`}
+                  }`}
               >
                 <div className="relative w-16 md:w-20 h-[85px] md:h-[106px] mx-auto print-photo">
                   <img

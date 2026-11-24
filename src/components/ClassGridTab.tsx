@@ -46,8 +46,6 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
   const [editingNames, setEditingNames] = useState<Record<string, string>>({});
   const [selectedPhotoStudent, setSelectedPhotoStudent] = useState<Student | null>(null);
 
-  const isDesktopApp = typeof window !== 'undefined' && Boolean((window as any).electron);
-
   const getTodayDate = () => {
     const d = new Date();
     const y = d.getFullYear();
@@ -65,9 +63,6 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
     return `${y}-${m}-${day}`;
   };
 
-  // ---------------------------------------------------------------------------
-  // 💡 [수정] 단일 selectedDate 대신 시작일/종료일 기간 상태 사용
-  // ---------------------------------------------------------------------------
   const [startDate, setStartDate] = useState<string>(getTodayDate());
   const [endDate, setEndDate] = useState<string>(getTodayDate());
 
@@ -102,9 +97,24 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
     return name.includes('결번') || name.includes('궐번');
   };
 
-  const movePhotoToAbsentFolder = (studentId: string, toAbsent: boolean) => {
+  // 📂 데스크톱 앱 & 웹/스마트폰 공용 결번 사진 이동 처리
+  const movePhotoToAbsentFolder = async (studentId: string, toAbsent: boolean) => {
+    // 1) 학교 메인 PC 데스크톱 앱인 경우
     if ((window as any).electron && (window as any).electron.movePhoto) {
-      (window as any).electron.movePhoto(studentId, toAbsent);
+      await (window as any).electron.movePhoto(studentId, toAbsent);
+      return;
+    }
+
+    // 2) 웹 브라우저나 스마트폰(내부/외부망) 접속인 경우 서버 API로 요청
+    try {
+      const baseUrl = window.location.protocol === 'file:' ? 'http://localhost:5173' : '';
+      await fetch(`${baseUrl}/api/move-photo`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ studentId, toAbsent }),
+      });
+    } catch (err) {
+      console.error('웹/모바일 결번 사진 이동 요청 실패:', err);
     }
   };
 
@@ -117,6 +127,26 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
       return `http://localhost:5173${cleanPath}`;
     }
     return cleanPath;
+  };
+
+  // 🎯 학생 개인별 누적 단속 이력 리스트 추출 함수 (최신순)
+  const getStudentPenaltyHistory = (studentId: string) => {
+    return penalties
+      .filter((p) => p.student_id === studentId && p.created_at)
+      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
+      .map((p) => {
+        const pDate = new Date(p.created_at);
+        const y = pDate.getFullYear();
+        const m = String(pDate.getMonth() + 1).padStart(2, '0');
+        const d = String(pDate.getDate()).padStart(2, '0');
+        const dayName = ['일', '월', '화', '수', '목', '금', '토'][pDate.getDay()];
+        const timeStr = pDate.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' });
+        return {
+          id: p.id,
+          dateStr: `${y}.${m}.${d}. (${dayName})`,
+          timeStr,
+        };
+      });
   };
 
   const getGradeStudentCount = (g: number) => {
@@ -169,9 +199,6 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
     }
   };
 
-  // ---------------------------------------------------------------------------
-  // 💡 [수정] 선택한 기간(startDate ~ endDate)에 해당하는 단속 데이터 필터링
-  // ---------------------------------------------------------------------------
   const datePenalties = penalties.filter((p) => {
     if (!p.created_at) return false;
     const pDate = new Date(p.created_at);
@@ -216,9 +243,6 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
     return sortOrder === 'asc' ? result : -result;
   });
 
-  // ---------------------------------------------------------------------------
-  // 💡 [수정] 선택한 기간의 단속 내역 CSV 엑셀 다운로드 함수
-  // ---------------------------------------------------------------------------
   const handleDownloadDatePenalties = () => {
     if (sortedDatePenaltyStudents.length === 0) {
       alert('다운로드할 단속 명단이 없습니다.');
@@ -234,8 +258,8 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    
-    const fileName = startDate === endDate 
+
+    const fileName = startDate === endDate
       ? `단속학생명단_${startDate}.csv`
       : `단속학생명단_${startDate}_~_${endDate}.csv`;
 
@@ -274,13 +298,46 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
 
   const focusList = students
     .filter((s) => !isAbsentStudent(s))
-    .map((s) => ({
-      student: s,
-      count: studentPenaltyCounts[s.id]?.count || 0,
-      first7thDate: studentPenaltyCounts[s.id]?.first7thDate,
-    }))
+    .map((s) => {
+      const count = studentPenaltyCounts[s.id]?.count || 0;
+
+      const studentPenalties = penalties
+        .filter((p) => p.student_id === s.id && p.created_at)
+        .sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+
+      let calculated7thDate = studentPenaltyCounts[s.id]?.first7thDate;
+      if (studentPenalties.length >= 7) {
+        const pDate = new Date(studentPenalties[6].created_at);
+        const y = pDate.getFullYear();
+        const m = String(pDate.getMonth() + 1).padStart(2, '0');
+        const d = String(pDate.getDate()).padStart(2, '0');
+        calculated7thDate = `${y}.${m}.${d}.`;
+      }
+
+      return {
+        student: s,
+        count,
+        first7thDate: calculated7thDate,
+      };
+    })
     .filter((item) => item.count >= focusThreshold)
     .sort((a, b) => b.count - a.count);
+
+  const getCountGradeBreakdown = (targetCount: number) => {
+    const targetStudents = warningList.filter((item) => item.count === targetCount);
+    const g1 = targetStudents.filter((item) => item.student.grade === 1).length;
+    const g2 = targetStudents.filter((item) => item.student.grade === 2).length;
+    const g3 = targetStudents.filter((item) => item.student.grade === 3).length;
+    return { total: targetStudents.length, g1, g2, g3 };
+  };
+
+  const count6Info = getCountGradeBreakdown(6);
+  const count5Info = getCountGradeBreakdown(5);
+  const count4Info = getCountGradeBreakdown(4);
+
+  const focusGrade1Count = focusList.filter((item) => item.student.grade === 1).length;
+  const focusGrade2Count = focusList.filter((item) => item.student.grade === 2).length;
+  const focusGrade3Count = focusList.filter((item) => item.student.grade === 3).length;
 
   const handleInputChange = (studentId: string, val: string) => {
     setEditingNames((prev) => ({ ...prev, [studentId]: val }));
@@ -292,16 +349,7 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
 
     const isAbsence = newName.includes('결번') || newName.includes('궐번');
 
-    if (isAbsence && !isDesktopApp) {
-      alert('⚠️ 사진 파일 자동 이동을 포함한 [결번 처리]는 학교 메인 PC(데스크톱 앱)에서만 실행 가능합니다.');
-      const originalStudent = students.find((s) => s.id === studentId);
-      if (originalStudent) {
-        setEditingNames((prev) => ({ ...prev, [studentId]: originalStudent.name }));
-      }
-      return;
-    }
-
-    movePhotoToAbsentFolder(studentId, isAbsence);
+    await movePhotoToAbsentFolder(studentId, isAbsence);
 
     const updatedStudents = students.map((s) => (s.id === studentId ? { ...s, name: newName } : s));
     saveStoredStudents(updatedStudents);
@@ -332,7 +380,7 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
     }
   };
 
-  const handlePaste = (
+  const handlePaste = async (
     e: React.ClipboardEvent<HTMLInputElement>,
     startGrade: number,
     startClassNum: number,
@@ -343,23 +391,18 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
     const pastedLines = pasteData.split(/\r\n|\n|\r/).map((line) => line.trim()).filter((line) => line.length > 0);
     if (pastedLines.length <= 1) return;
 
-    const containsAbsence = pastedLines.some((l) => l.includes('결번') || l.includes('궐번'));
-    if (containsAbsence && !isDesktopApp) {
-      alert('⚠️ 사진 파일 자동 이동을 포함한 [결번 처리]는 학교 메인 PC(데스크톱 앱)에서만 실행 가능합니다.');
-      return;
-    }
-
     e.preventDefault();
     let updatedStudents = [...students];
 
-    pastedLines.forEach((name, index) => {
+    for (let index = 0; index < pastedLines.length; index++) {
+      const name = pastedLines[index];
       const targetNumber = startNumber + index;
       const formattedClass = String(startClassNum).padStart(2, '0');
       const formattedNumber = String(targetNumber).padStart(2, '0');
       const targetId = `${startGrade}${formattedClass}${formattedNumber}`;
 
       const isAbsence = name.includes('결번') || name.includes('궐번');
-      movePhotoToAbsentFolder(targetId, isAbsence);
+      await movePhotoToAbsentFolder(targetId, isAbsence);
 
       const existingIndex = updatedStudents.findIndex((s) => s.id === targetId);
 
@@ -374,13 +417,13 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
           name,
         });
       }
-    });
+    }
 
     saveStoredStudents(updatedStudents);
     onStudentsUpdated(updatedStudents);
 
     try {
-      supabase.from('students').upsert(
+      await supabase.from('students').upsert(
         updatedStudents.map((s) => ({
           id: s.id,
           name: s.name,
@@ -410,51 +453,91 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
 
   return (
     <div className="space-y-2 flex flex-col relative">
-      
-      {/* 📸 사진 팝업 모달 */}
-      {selectedPhotoStudent && (
-        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-3xl p-6 max-w-sm w-full space-y-4 shadow-2xl animate-in zoom-in-95 duration-150 relative text-center">
-            <button
-              onClick={() => setSelectedPhotoStudent(null)}
-              className="absolute top-4 right-4 text-slate-400 hover:text-slate-700 font-bold text-sm cursor-pointer"
-            >
-              ✕
-            </button>
 
-            <img
-              src={getStudentPhotoUrl(selectedPhotoStudent, 'jpg')}
-              alt={selectedPhotoStudent.name}
-              onError={(e) => {
-                const target = e.target as HTMLImageElement;
-                if (target.src.endsWith('.jpg')) {
-                  target.src = getStudentPhotoUrl(selectedPhotoStudent, 'JPG');
-                } else if (target.src.endsWith('.JPG')) {
-                  target.src = getStudentPhotoUrl(selectedPhotoStudent, 'png');
-                } else {
-                  target.onerror = null;
-                  target.src = `https://api.dicebear.com/7.x/bottts/svg?seed=${selectedPhotoStudent.id}`;
-                }
-              }}
-              className="w-36 h-48 rounded-3xl object-cover object-top mx-auto border-2 border-emerald-500 shadow-md"
-            />
+      {/* 📸 🎯 학생 사진 & 단속 이력 통합 팝업 모달 */}
+      {selectedPhotoStudent && (() => {
+        const studentHistory = getStudentPenaltyHistory(selectedPhotoStudent.id);
 
-            <div className="space-y-1">
-              <h3 className="text-2xl font-black text-slate-900">{selectedPhotoStudent.name}</h3>
-              <p className="text-sm font-medium text-slate-600">
-                {selectedPhotoStudent.grade}학년 {selectedPhotoStudent.classNum}반 {selectedPhotoStudent.number}번 ({selectedPhotoStudent.id})
-              </p>
+        return (
+          <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in duration-150">
+            <div className="bg-white border border-slate-200 rounded-3xl p-5 max-w-sm w-full space-y-4 shadow-2xl animate-in zoom-in-95 duration-150 relative text-center max-h-[90vh] flex flex-col">
+              <button
+                onClick={() => setSelectedPhotoStudent(null)}
+                className="absolute top-4 right-4 text-slate-400 hover:text-slate-700 font-bold text-sm cursor-pointer z-10"
+              >
+                ✕
+              </button>
+
+              <div className="space-y-3 shrink-0">
+                <img
+                  src={getStudentPhotoUrl(selectedPhotoStudent, 'jpg')}
+                  alt={selectedPhotoStudent.name}
+                  onError={(e) => {
+                    const target = e.target as HTMLImageElement;
+                    if (target.src.endsWith('.jpg')) {
+                      target.src = getStudentPhotoUrl(selectedPhotoStudent, 'JPG');
+                    } else if (target.src.endsWith('.JPG')) {
+                      target.src = getStudentPhotoUrl(selectedPhotoStudent, 'png');
+                    } else {
+                      target.onerror = null;
+                      target.src = `https://api.dicebear.com/7.x/bottts/svg?seed=${selectedPhotoStudent.id}`;
+                    }
+                  }}
+                  className="w-28 h-36 rounded-2xl object-cover object-top mx-auto border-2 border-emerald-500 shadow-md"
+                />
+
+                <div className="space-y-0.5">
+                  <h3 className="text-xl font-black text-slate-900">{selectedPhotoStudent.name}</h3>
+                  <p className="text-xs font-semibold text-slate-600">
+                    {selectedPhotoStudent.grade}학년 {selectedPhotoStudent.classNum}반 {selectedPhotoStudent.number}번 ({selectedPhotoStudent.id})
+                  </p>
+                </div>
+              </div>
+
+              {/* 🎯 누적 단속 히스토리 영역 */}
+              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-3 space-y-2 flex-1 overflow-hidden flex flex-col text-left">
+                <div className="flex items-center justify-between border-b border-slate-200 pb-1.5 shrink-0">
+                  <span className="text-xs font-extrabold text-slate-800 flex items-center gap-1">
+                    <span>🚨</span> 누적 단속 이력
+                  </span>
+                  <span className="text-[10px] font-mono font-bold text-rose-600 bg-rose-50 border border-rose-200 px-2 py-0.5 rounded-full">
+                    총 {studentHistory.length}회
+                  </span>
+                </div>
+
+                <div className="overflow-y-auto space-y-1.5 pr-0.5 max-h-40 flex-1">
+                  {studentHistory.length === 0 ? (
+                    <div className="text-center py-6 text-slate-400 text-xs font-medium">
+                      단속 기록이 없습니다. 🎉
+                    </div>
+                  ) : (
+                    studentHistory.map((item, idx) => (
+                      <div
+                        key={item.id || idx}
+                        className="bg-white border border-slate-200/80 rounded-xl px-2.5 py-1.5 flex items-center justify-between text-xs shadow-2xs hover:bg-emerald-50/50 transition-colors"
+                      >
+                        <span className="font-mono font-bold text-slate-700 text-[11px]">
+                          {item.dateStr}
+                        </span>
+                        <span className="font-mono font-bold text-emerald-700 bg-emerald-50 px-1.5 py-0.2 rounded border border-emerald-100 text-[10px]">
+                          {item.timeStr}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
+              <button
+                onClick={() => setSelectedPhotoStudent(null)}
+                className="w-full bg-slate-900 text-white font-bold py-2.5 rounded-xl text-xs hover:bg-slate-800 transition-all cursor-pointer shrink-0"
+              >
+                닫기
+              </button>
             </div>
-
-            <button
-              onClick={() => setSelectedPhotoStudent(null)}
-              className="w-full bg-slate-900 text-white font-bold py-3 rounded-2xl text-xs hover:bg-slate-800 transition-all cursor-pointer"
-            >
-              닫기
-            </button>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {memoModalStudent && (
         <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
@@ -494,16 +577,15 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
 
       {/* 🔝 상단 헤더 영역 */}
       <div className="bg-white p-2 rounded-2xl border border-slate-200 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-2">
-        
+
         <div className="w-full md:w-auto shrink-0">
           <div className="grid grid-cols-3 md:flex gap-1 bg-slate-100/80 p-1 rounded-xl border border-slate-200/60 w-full">
             <button
               onClick={() => setSubTab('grid')}
-              className={`py-1.5 px-1 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer ${
-                subTab === 'grid'
-                  ? 'bg-slate-900 text-white shadow-sm'
-                  : 'bg-white text-slate-700 hover:bg-slate-50 border border-slate-200'
-              }`}
+              className={`py-1.5 px-1 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer ${subTab === 'grid'
+                ? 'bg-slate-900 text-white shadow-sm'
+                : 'bg-white text-slate-700 hover:bg-slate-50 border border-slate-200'
+                }`}
             >
               <span>📊</span>
               <span>반별 누적</span>
@@ -512,11 +594,10 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
             {isPrivileged && (
               <button
                 onClick={() => setSubTab('date')}
-                className={`py-1.5 px-1 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer ${
-                  subTab === 'date'
-                    ? 'bg-slate-900 text-white shadow-sm'
-                    : 'bg-white text-slate-500 hover:bg-slate-50 border border-slate-200'
-                }`}
+                className={`py-1.5 px-1 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer ${subTab === 'date'
+                  ? 'bg-slate-900 text-white shadow-sm'
+                  : 'bg-white text-slate-500 hover:bg-slate-50 border border-slate-200'
+                  }`}
               >
                 <span>📅</span>
                 <span>일자별 단속</span>
@@ -526,11 +607,10 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
             {isPrivileged && (
               <button
                 onClick={() => setSubTab('list')}
-                className={`py-1.5 px-1 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer ${
-                  subTab === 'list'
-                    ? 'bg-rose-600 text-white shadow-sm'
-                    : 'bg-white text-slate-500 hover:text-rose-600 hover:bg-slate-50 border border-slate-200'
-                }`}
+                className={`py-1.5 px-1 sm:px-3 rounded-lg text-[11px] sm:text-xs font-bold transition-all flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer ${subTab === 'list'
+                  ? 'bg-rose-600 text-white shadow-sm'
+                  : 'bg-white text-slate-500 hover:text-rose-600 hover:bg-slate-50 border border-slate-200'
+                  }`}
               >
                 <span>📋</span>
                 <span>기준별 누적</span>
@@ -540,47 +620,46 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
         </div>
 
         <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 w-full md:w-auto shrink-0 pt-1 md:pt-0">
-          
-          {/* 💡 [수정] 시작일 ~ 종료일 기간 선택기 및 기간 다운로드 바 */}
+
           {subTab === 'date' && isPrivileged && (
             <div className="flex items-center gap-1.5 flex-wrap w-full md:w-auto">
-              <button 
+              <button
                 onClick={() => {
                   setStartDate(getTodayDate());
                   setEndDate(getTodayDate());
-                }} 
+                }}
                 className={`px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer ${startDate === getTodayDate() && endDate === getTodayDate() ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}
               >
                 오늘
               </button>
-              <button 
+              <button
                 onClick={() => {
                   setStartDate(getYesterdayDate());
                   setEndDate(getYesterdayDate());
-                }} 
+                }}
                 className={`px-2.5 py-1 rounded-lg text-xs font-bold cursor-pointer ${startDate === getYesterdayDate() && endDate === getYesterdayDate() ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}
               >
                 어제
               </button>
 
               <div className="flex items-center gap-1 bg-slate-50 border border-slate-300 rounded-lg px-2 py-0.5">
-                <input 
-                  type="date" 
-                  value={startDate} 
-                  onChange={(e) => setStartDate(e.target.value)} 
-                  className="bg-transparent font-bold text-xs text-slate-800 cursor-pointer outline-none" 
+                <input
+                  type="date"
+                  value={startDate}
+                  onChange={(e) => setStartDate(e.target.value)}
+                  className="bg-transparent font-bold text-xs text-slate-800 cursor-pointer outline-none"
                 />
                 <span className="text-slate-400 font-bold text-xs">~</span>
-                <input 
-                  type="date" 
-                  value={endDate} 
-                  onChange={(e) => setEndDate(e.target.value)} 
-                  className="bg-transparent font-bold text-xs text-slate-800 cursor-pointer outline-none" 
+                <input
+                  type="date"
+                  value={endDate}
+                  onChange={(e) => setEndDate(e.target.value)}
+                  className="bg-transparent font-bold text-xs text-slate-800 cursor-pointer outline-none"
                 />
               </div>
 
-              <button 
-                onClick={handleDownloadDatePenalties} 
+              <button
+                onClick={handleDownloadDatePenalties}
                 className="bg-emerald-600 hover:bg-emerald-700 text-white font-bold px-3 py-1 rounded-lg text-xs transition-all shadow-sm cursor-pointer whitespace-nowrap"
               >
                 📊 기간 다운로드
@@ -606,11 +685,10 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
               <div className="flex items-center gap-1 text-rose-600 font-black text-xs bg-rose-50 px-2 py-1 rounded-xl border border-rose-200 shrink-0">
                 <span>▲ 오늘지도</span>
                 <span
-                  className={`px-1.5 py-0.5 rounded-md font-mono text-[10px] transition-all inline-block ${
-                    totalTodayPenalizedCount > 0
-                      ? 'bg-rose-500 text-white font-black shadow-sm animate-bounce ring-2 ring-rose-300'
-                      : 'bg-rose-100 text-rose-700'
-                  }`}
+                  className={`px-1.5 py-0.5 rounded-md font-mono text-[10px] transition-all inline-block ${totalTodayPenalizedCount > 0
+                    ? 'bg-rose-500 text-white font-black shadow-sm animate-bounce ring-2 ring-rose-300'
+                    : 'bg-rose-100 text-rose-700'
+                    }`}
                 >
                   {currentGradeTodayPenalizedCount}/{totalTodayPenalizedCount}명
                 </span>
@@ -635,6 +713,7 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
         </div>
       </div>
 
+      {/* 📊 반별 누적 탭 */}
       {subTab === 'grid' && (
         <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 xl:grid-cols-10 gap-1.5 pb-2">
           {Array.from({ length: currentGradeClassCount }, (_, i) => i + 1).map((classNum) => {
@@ -693,7 +772,7 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
                               className={`w-full mx-0.5 px-0.5 py-0 text-[12px] font-medium rounded focus:outline-none focus:bg-emerald-50 focus:border-emerald-400 border border-transparent hover:border-slate-300 ${nameBgColor} ${isMissingNum ? 'text-rose-600 font-bold' : 'text-slate-800'}`}
                             />
                           ) : (
-                            <span 
+                            <span
                               onClick={() => !isMissingNum && handleOpenPhoto(st)}
                               className={`font-medium text-[12px] truncate flex-1 text-left px-0.5 py-0 rounded cursor-pointer hover:underline ${nameBgColor} ${isMissingNum ? 'text-rose-600' : 'text-slate-800'}`}
                             >
@@ -721,7 +800,7 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
           <div className="border-b border-slate-100 pb-3.5 flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
               <h3 className="text-sm font-extrabold text-slate-800 flex items-center gap-2">
-                <span>📅</span> 
+                <span>📅</span>
                 <span>
                   {startDate === endDate ? `${startDate}` : `${startDate} ~ ${endDate}`} 단속 학생 명단
                 </span>
@@ -735,9 +814,8 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
               <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl border border-slate-200/80 text-xs font-bold">
                 <button
                   onClick={() => setGradeFilter(0)}
-                  className={`px-2 py-0.5 rounded-lg transition-all cursor-pointer ${
-                    gradeFilter === 0 ? 'bg-slate-900 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-                  }`}
+                  className={`px-2 py-0.5 rounded-lg transition-all cursor-pointer ${gradeFilter === 0 ? 'bg-slate-900 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                    }`}
                 >
                   전체
                 </button>
@@ -745,9 +823,8 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
                   <button
                     key={g}
                     onClick={() => setGradeFilter(g)}
-                    className={`px-2 py-0.5 rounded-lg transition-all cursor-pointer ${
-                      gradeFilter === g ? 'bg-slate-900 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-                    }`}
+                    className={`px-2 py-0.5 rounded-lg transition-all cursor-pointer ${gradeFilter === g ? 'bg-slate-900 text-white shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+                      }`}
                   >
                     {g}학년
                   </button>
@@ -815,10 +892,55 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
       {/* 📋 기준별 누적 탭 */}
       {subTab === 'list' && isPrivileged && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+
+          {/* 🟡 1. 4회 이상 명단 카드 */}
           <div className="bg-white border border-amber-200 rounded-2xl p-3 md:p-4 shadow-sm space-y-3 h-fit">
+
+            {/* 카드 상단 헤더 */}
             <div className="bg-amber-100 border border-amber-300 p-2 rounded-xl text-center flex items-center justify-center">
               <h3 className="font-black text-amber-900 text-xs">🟡 {warningThreshold}회 이상 명단 ({warningList.length}명)</h3>
             </div>
+
+            {/* 🎯 6회, 5회, 4회 세부 인원 요약 바 */}
+            <div className="grid grid-cols-3 gap-1.5 pt-0.5">
+              <div className="bg-amber-50/90 border border-amber-200 rounded-xl p-1.5 text-center shadow-2xs">
+                <div className="text-[10px] font-extrabold text-amber-900 flex items-center justify-center gap-1">
+                  <span>🚨 6회</span>
+                  <span className="bg-amber-200 text-amber-900 font-mono font-black px-1.5 py-0.2 rounded text-[9px]">
+                    {count6Info.total}명
+                  </span>
+                </div>
+                <div className="text-[9px] font-mono font-bold text-slate-500 mt-0.5">
+                  ({count6Info.g1} / {count6Info.g2} / {count6Info.g3})
+                </div>
+              </div>
+
+              <div className="bg-amber-50/90 border border-amber-200 rounded-xl p-1.5 text-center shadow-2xs">
+                <div className="text-[10px] font-extrabold text-amber-900 flex items-center justify-center gap-1">
+                  <span>⚠️ 5회</span>
+                  <span className="bg-amber-200 text-amber-900 font-mono font-black px-1.5 py-0.2 rounded text-[9px]">
+                    {count5Info.total}명
+                  </span>
+                </div>
+                <div className="text-[9px] font-mono font-bold text-slate-500 mt-0.5">
+                  ({count5Info.g1} / {count5Info.g2} / {count5Info.g3})
+                </div>
+              </div>
+
+              <div className="bg-amber-50/90 border border-amber-200 rounded-xl p-1.5 text-center shadow-2xs">
+                <div className="text-[10px] font-extrabold text-amber-900 flex items-center justify-center gap-1">
+                  <span>🔸 4회</span>
+                  <span className="bg-amber-200 text-amber-900 font-mono font-black px-1.5 py-0.2 rounded text-[9px]">
+                    {count4Info.total}명
+                  </span>
+                </div>
+                <div className="text-[9px] font-mono font-bold text-slate-500 mt-0.5">
+                  ({count4Info.g1} / {count4Info.g2} / {count4Info.g3})
+                </div>
+              </div>
+            </div>
+
+            {/* 4회 이상 테이블 */}
             <div className="overflow-x-auto border border-amber-200 rounded-xl">
               <table className="w-full text-xs text-center border-collapse min-w-[240px]">
                 <thead>
@@ -852,10 +974,20 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
             </div>
           </div>
 
+          {/* 🔴 2. 7회 이상 집중지도 명단 카드 */}
           <div className="bg-white border border-rose-200 rounded-2xl p-3 md:p-4 shadow-sm space-y-3 h-fit">
-            <div className="bg-rose-600 p-2 rounded-xl text-center text-white flex items-center justify-center">
-              <h3 className="font-black text-xs text-center">🔴 {focusThreshold}회 이상 집중지도 명단 ({focusList.length}명)</h3>
+
+            {/* 🎯 7회 이상 집중지도 헤더 (총 명수 및 학년별 세부 인원 표출) */}
+            <div className="bg-rose-600 p-2 rounded-xl text-center text-white flex flex-col sm:flex-row items-center justify-center gap-1.5 shadow-xs">
+              <h3 className="font-black text-xs text-center">
+                🔴 {focusThreshold}회 이상 집중지도 명단
+              </h3>
+              <span className="text-[11px] font-extrabold bg-rose-700/80 px-2 py-0.5 rounded-md font-mono text-rose-100 border border-rose-500/50">
+                ({focusList.length}명, {focusGrade1Count} / {focusGrade2Count} / {focusGrade3Count})
+              </span>
             </div>
+
+            {/* 7회 이상 테이블 */}
             <div className="overflow-x-auto border border-rose-200 rounded-xl">
               <table className="w-full text-xs text-center border-collapse min-w-[320px]">
                 <thead>
@@ -863,7 +995,7 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
                     <th className="py-2 px-1.5">학번</th>
                     <th className="py-2 px-1.5">이름</th>
                     <th className="py-2 px-1.5">횟수</th>
-                    <th className="py-2 px-1.5">{focusThreshold}회 달성일</th>
+                    <th className="py-2 px-1.5">날짜</th>
                     <th className="py-2 px-1.5">지도 상태</th>
                   </tr>
                 </thead>
@@ -874,6 +1006,10 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
                     focusList.map(({ student, count, first7thDate }) => {
                       const record = guidanceRecords[student.id];
                       const isCompleted = record?.completed;
+
+                      const formattedDate = first7thDate
+                        ? first7thDate.replace(/-/g, '. ')
+                        : new Date().toLocaleDateString('ko-KR');
 
                       return (
                         <tr key={student.id} className="hover:bg-rose-50/50 transition-all">
@@ -886,8 +1022,12 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
                               {student.name}
                             </span>
                           </td>
-                          <td className="py-2 px-1.5"><span className="bg-rose-600 text-white font-bold px-1.5 py-0.5 rounded-full text-[10px]">{count}회</span></td>
-                          <td className="py-2 px-1.5 font-mono text-slate-500 text-[10px]">{first7thDate || '최근'}</td>
+                          <td className="py-2 px-1.5">
+                            <span className="bg-rose-600 text-white font-bold px-1.5 py-0.5 rounded-full text-[10px]">{count}회</span>
+                          </td>
+                          <td className="py-2 px-1.5 font-mono text-slate-600 font-bold text-[10px]">
+                            {formattedDate}
+                          </td>
                           <td className="py-2 px-1.5">
                             <div className="flex items-center justify-center gap-1">
                               <button onClick={() => handleToggleGuidance(student.id)} className={`px-2 py-0.5 rounded-xl text-[10px] font-extrabold transition-all shadow-sm cursor-pointer ${isCompleted ? 'bg-emerald-500 text-white' : 'bg-amber-100 text-amber-800 border border-amber-300'}`}>
@@ -904,6 +1044,7 @@ export const ClassGridTab: React.FC<ClassGridTabProps> = ({
               </table>
             </div>
           </div>
+
         </div>
       )}
     </div>

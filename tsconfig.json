@@ -16,5 +16,5 @@
     "noUnusedParameters": false,
     "noImplicitReturns": false
   },
-  "include": ["src"]
+  "include": ["src/**/*", "src/vite-env.d.ts"]
 }
