@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { supabase } from '../lib/supabase';
 import type { TeacherAccount } from './AuthModal';
+import { getTeacherSessionToken, describeAuthResult } from '../lib/teacherSession';
 
 interface ChangePasswordModalProps {
   isOpen: boolean;
@@ -8,8 +9,6 @@ interface ChangePasswordModalProps {
   currentUser: TeacherAccount | null;
   onPasswordChanged?: (updatedUser: TeacherAccount) => void;
 }
-
-const LOCAL_STORAGE_KEY = 'SCHOOL_GUIDANCE_TEACHERS_DATA_V1';
 
 export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
   isOpen,
@@ -41,10 +40,9 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
     e.preventDefault();
     setErrorMessage('');
 
-    // 1. 현재 비밀번호 검증
-    const realCurrentPassword = currentUser.password || '1234';
-    if (currentPassword !== realCurrentPassword) {
-      setErrorMessage('현재 비밀번호가 일치하지 않습니다.');
+    // 1. 입력값 검사 (현재 비밀번호 확인은 DB 함수가 처리)
+    if (!currentPassword.trim()) {
+      setErrorMessage('현재 비밀번호를 입력해 주세요.');
       return;
     }
 
@@ -69,41 +67,37 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
       return;
     }
 
+    const token = currentUser.sessionToken || getTeacherSessionToken(currentUser.id);
+    if (!token) {
+      setErrorMessage(describeAuthResult('SESSION_EXPIRED'));
+      return;
+    }
+
     setIsLoading(true);
 
     try {
-      const updatedUser: TeacherAccount = {
-        ...currentUser,
-        password: newPassword.trim(),
-      };
-
-      // 3-1. Supabase DB 업데이트
-      const { error } = await supabase
-        .from('teachers')
-        .update({ password: newPassword.trim() })
-        .eq('id', currentUser.id);
+      // 3. DB 함수로 비밀번호 변경 (현재 비밀번호 확인 + 암호화 저장)
+      const { data, error } = await supabase.rpc('teacher_change_password', {
+        p_token: token,
+        p_current: currentPassword.trim(),
+        p_new: newPassword.trim(),
+      });
 
       if (error) {
-        console.warn('Supabase DB 비밀번호 변경 중 경고:', error.message);
+        console.error('비밀번호 변경 요청 오류:', error);
+        setErrorMessage(describeAuthResult(null));
+        return;
       }
 
-      // 3-2. 로컬 스토리지 교사 전체 데이터 동기화
-      try {
-        const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
-        if (saved) {
-          const teachers: TeacherAccount[] = JSON.parse(saved);
-          const updatedTeachers = teachers.map((t) =>
-            t.id === currentUser.id ? { ...t, password: newPassword.trim() } : t
-          );
-          localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(updatedTeachers));
-        }
-      } catch (err) {
-        console.error('로컬 스토리지 동기화 오류:', err);
+      if (data !== 'OK') {
+        setErrorMessage(describeAuthResult(data as string));
+        return;
       }
 
-      // 4. 변경 성공 처리
+      // 4. 변경 성공 처리 (비밀번호는 브라우저에 보관하지 않음)
       if (onPasswordChanged) {
-        onPasswordChanged(updatedUser);
+        const { password: _removed, ...rest } = currentUser;
+        onPasswordChanged({ ...rest });
       }
 
       alert(`🎉 비밀번호가 성공적으로 변경되었습니다!`);
@@ -119,7 +113,7 @@ export const ChangePasswordModal: React.FC<ChangePasswordModalProps> = ({
   return (
     <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm z-[9999] flex items-center justify-center p-4">
       <div className="bg-white border border-slate-200 rounded-3xl p-6 max-w-sm w-full space-y-5 shadow-2xl animate-in zoom-in-95 duration-150 relative">
-        
+
         {/* 헤더 */}
         <div className="flex justify-between items-center border-b border-slate-100 pb-3">
           <h3 className="text-sm font-extrabold text-slate-800 flex items-center gap-1.5">

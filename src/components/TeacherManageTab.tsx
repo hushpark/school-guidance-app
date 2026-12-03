@@ -1,13 +1,24 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from '../lib/supabase';
 import type { TeacherRole } from '../types';
+import { getTeacherSessionToken, describeAuthResult } from '../lib/teacherSession';
 
 export interface TeacherAccount {
   id: string;
   name: string;
+  /** @deprecated 보안 강화로 더 이상 브라우저에 비밀번호를 보관하지 않습니다. */
   password?: string;
   role: TeacherRole;
   gradeClass?: string;
+}
+
+// DB 함수(admin_save_teachers)로 보내는 교사 정보 (password는 바꿀 때만 포함)
+interface TeacherSaveItem {
+  id: string;
+  name?: string;
+  role?: TeacherRole;
+  grade_class?: string;
+  password?: string;
 }
 
 interface TeacherManageTabProps {
@@ -31,15 +42,6 @@ const formatTeacherName = (name: string): string => {
   return `${trimmed} 선생님`;
 };
 
-const DEFAULT_TEACHERS: TeacherAccount[] = [
-  { id: 'admin', name: '강감찬 선생님', password: 'admin', role: 'admin', gradeClass: '비담임' },
-  { id: 'principal', name: '세종대왕 교장선생님', password: '1234', role: 'principal', gradeClass: '비담임' },
-  { id: 'vice_principal', name: '율곡이이 교감선생님', password: '1234', role: 'vice_principal', gradeClass: '비담임' },
-  { id: 'manager', name: '이순신 선생님', password: 'manager', role: 'manager', gradeClass: '비담임' },
-  { id: 'teacher1', name: '김철수 선생님', password: '1234', role: 'teacher', gradeClass: '1학년 1반' },
-  { id: 'teacher2', name: '이영희 선생님', password: '1234', role: 'teacher', gradeClass: '1학년 2반' },
-];
-
 export const TeacherManageTab: React.FC<TeacherManageTabProps> = () => {
   const [subMode, setSubMode] = useState<'single' | 'batch'>('single');
 
@@ -59,14 +61,17 @@ export const TeacherManageTab: React.FC<TeacherManageTabProps> = () => {
   const [teachers, setTeachers] = useState<TeacherAccount[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
 
+  // 🔐 비밀번호 칸은 DB에서 읽을 수 없음 → 필요한 칸만 조회
   const fetchTeachersFromDB = async () => {
     try {
-      const { data, error } = await supabase.from('teachers').select('*').order('created_at', { ascending: true });
-      if (!error && data && data.length > 0) {
+      const { data, error } = await supabase
+        .from('teachers')
+        .select('id, name, role, grade_class, created_at')
+        .order('created_at', { ascending: true });
+      if (!error && data) {
         const formatted: TeacherAccount[] = data.map((t: any) => ({
           id: t.id,
           name: t.name,
-          password: t.password || '1234',
           role: (t.role as TeacherRole) || 'teacher',
           gradeClass: t.grade_class || '비담임',
         }));
@@ -74,49 +79,67 @@ export const TeacherManageTab: React.FC<TeacherManageTabProps> = () => {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(formatted));
         return;
       }
+      if (error) console.error('Supabase 교사 데이터 로드 오류:', error);
     } catch (e) {
       console.error('Supabase 교사 데이터 로드 오류:', e);
     }
 
+    // DB 연결 실패 시 마지막으로 불러온 명단(비밀번호 없음)만 표시
     try {
       const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
       if (saved) {
         const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setTeachers(parsed);
+        if (Array.isArray(parsed)) {
+          setTeachers(parsed.map(({ password: _removed, ...rest }: TeacherAccount) => rest));
           return;
         }
       }
-    } catch (e) {}
+    } catch (e) { }
 
-    setTeachers(DEFAULT_TEACHERS);
+    setTeachers([]);
   };
 
   useEffect(() => {
     fetchTeachersFromDB();
   }, []);
 
-  const syncTeachersToSupabase = async (updatedList: TeacherAccount[]) => {
-    setTeachers(updatedList);
-    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(updatedList));
+  // 관리자 세션 토큰 확인 (없으면 안내 후 중단)
+  const getAdminToken = (): string | null => {
+    const token = getTeacherSessionToken();
+    if (!token) {
+      alert(`⚠️ ${describeAuthResult('SESSION_EXPIRED')}`);
+      return null;
+    }
+    return token;
+  };
+
+  // 🔐 교사 추가·수정·비밀번호 초기화는 DB 함수(admin_save_teachers)로만 처리
+  const saveTeachersToDB = async (items: TeacherSaveItem[]): Promise<boolean> => {
+    const token = getAdminToken();
+    if (!token) return false;
 
     try {
-      const dbPayload = updatedList.map((t) => ({
-        id: t.id,
-        name: t.name,
-        password: t.password || '1234',
-        role: t.role,
-        grade_class: t.gradeClass || '비담임',
-      }));
-      await supabase.from('teachers').upsert(dbPayload);
+      const { data, error } = await supabase.rpc('admin_save_teachers', {
+        p_token: token,
+        p_teachers: items,
+      });
+      if (error || data !== 'OK') {
+        if (error) console.error('교사 계정 저장 오류:', error);
+        alert(`⚠️ ${describeAuthResult(error ? null : (data as string))}`);
+        return false;
+      }
+      await fetchTeachersFromDB();
+      return true;
     } catch (e) {
-      console.error('Supabase DB 교사 동기화 오류:', e);
+      console.error('교사 계정 저장 오류:', e);
+      alert(`⚠️ ${describeAuthResult(null)}`);
+      return false;
     }
   };
 
   const handleDownloadTeacherTemplate = () => {
     const csvContent = "\uFEFF교사ID,성명,비밀번호,담당학급\nteacher01,이순신,1234,비담임\nteacher02,김철수,1234,1학년 1반\nteacher03,이영희,1234,1학년 2반";
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-utf-8;' });
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
@@ -133,14 +156,15 @@ export const TeacherManageTab: React.FC<TeacherManageTabProps> = () => {
       return;
     }
 
-    let csvContent = "\uFEFF교사ID,성명,비밀번호,권한,담당학급\n";
+    // 🔐 비밀번호는 암호화되어 있어 내려받을 수 없음 (명단만 저장)
+    let csvContent = "\uFEFF교사ID,성명,권한,담당학급\n";
     teachers.forEach((t) => {
-      const roleKor = 
-        t.role === 'admin' ? '관리자' : 
-        t.role === 'principal' ? '교장' : 
-        t.role === 'vice_principal' ? '교감' : 
-        t.role === 'manager' ? '인성인권부' : '일반교사';
-      csvContent += `${t.id},${t.name},${t.password || '1234'},${roleKor},${t.gradeClass || '비담임'}\n`;
+      const roleKor =
+        t.role === 'admin' ? '관리자' :
+          t.role === 'principal' ? '교장' :
+            t.role === 'vice_principal' ? '교감' :
+              t.role === 'manager' ? '인성인권부' : '일반교사';
+      csvContent += `${t.id},${t.name},${roleKor},${t.gradeClass || '비담임'}\n`;
     });
 
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -162,19 +186,19 @@ export const TeacherManageTab: React.FC<TeacherManageTabProps> = () => {
   };
 
   const handleSaveEdit = async (id: string) => {
+    const target = teachers.find((t) => t.id === id);
+    if (!target) return;
     const formattedName = formatTeacherName(editName);
-    const updated = teachers.map((t) =>
-      t.id === id
-        ? {
-            ...t,
-            name: formattedName || t.name,
-            role: editRole,
-            gradeClass: editGradeClass.trim() || '비담임',
-          }
-        : t
-    );
-    await syncTeachersToSupabase(updated);
-    setEditingId(null);
+
+    const ok = await saveTeachersToDB([
+      {
+        id,
+        name: formattedName || target.name,
+        role: editRole,
+        grade_class: editGradeClass.trim() || '비담임',
+      },
+    ]);
+    if (ok) setEditingId(null);
   };
 
   const handleCancelEdit = () => {
@@ -198,16 +222,16 @@ export const TeacherManageTab: React.FC<TeacherManageTabProps> = () => {
       return;
     }
 
-    const newAccount: TeacherAccount = {
-      id: trimmedId,
-      name: formattedName,
-      password: newPassword.trim() || '1234',
-      role: newRole,
-      gradeClass: newGradeClass.trim() || '비담임',
-    };
-
-    const updated = [...teachers, newAccount];
-    await syncTeachersToSupabase(updated);
+    const ok = await saveTeachersToDB([
+      {
+        id: trimmedId,
+        name: formattedName,
+        password: newPassword.trim() || '1234',
+        role: newRole,
+        grade_class: newGradeClass.trim() || '비담임',
+      },
+    ]);
+    if (!ok) return;
 
     setNewId('');
     setNewName('');
@@ -231,11 +255,12 @@ export const TeacherManageTab: React.FC<TeacherManageTabProps> = () => {
 
     let addedCount = 0;
     let skippedCount = 0;
-    const updated = [...teachers];
+    const newItems: TeacherSaveItem[] = [];
+    const seenIds = teachers.map((t) => t.id.toLowerCase());
 
     lines.forEach((line) => {
       const parts = line.split(/[\t,]+/).map((p) => p.trim()).filter((p) => p.length > 0);
-      
+
       if (parts.length >= 2) {
         const id = parts[0];
         const rawName = parts[1];
@@ -247,13 +272,14 @@ export const TeacherManageTab: React.FC<TeacherManageTabProps> = () => {
         const password = thirdVal.includes('반') || thirdVal.includes('학년') || thirdVal === '비담임' ? '1234' : thirdVal;
         const gradeClass = thirdVal.includes('반') || thirdVal.includes('학년') || thirdVal === '비담임' ? thirdVal : fourthVal;
 
-        if (!updated.some((t) => t.id.toLowerCase() === id.toLowerCase())) {
-          updated.push({
+        if (!seenIds.includes(id.toLowerCase())) {
+          seenIds.push(id.toLowerCase());
+          newItems.push({
             id,
             name: formattedName,
             password,
             role: 'teacher',
-            gradeClass,
+            grade_class: gradeClass,
           });
           addedCount++;
         } else {
@@ -262,29 +288,44 @@ export const TeacherManageTab: React.FC<TeacherManageTabProps> = () => {
       }
     });
 
-    await syncTeachersToSupabase(updated);
+    if (newItems.length === 0) {
+      alert(`추가할 새 교사 계정이 없습니다.${skippedCount > 0 ? ` (중복 ID ${skippedCount}건 제외됨)` : ''}`);
+      return;
+    }
+
+    const ok = await saveTeachersToDB(newItems);
+    if (!ok) return;
     setBatchText('');
     alert(`🎉 총 ${addedCount}명의 교사 계정이 DB에 일괄 등록되었습니다!${skippedCount > 0 ? ` (중복 ID ${skippedCount}건 제외됨)` : ''}`);
   };
 
   const handleDeleteTeacher = async (id: string, name: string) => {
-    if (confirm(`${name} 계정(${id})을 삭제하시겠습니까?`)) {
-      const updated = teachers.filter((t) => t.id !== id);
-      setTeachers(updated);
-      localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(updated));
+    if (!confirm(`${name} 계정(${id})을 삭제하시겠습니까?`)) return;
 
-      try {
-        await supabase.from('teachers').delete().eq('id', id);
-      } catch (e) {
-        console.error('Supabase DB 삭제 오류:', e);
+    const token = getAdminToken();
+    if (!token) return;
+
+    try {
+      const { data, error } = await supabase.rpc('admin_delete_teacher', {
+        p_token: token,
+        p_id: id,
+      });
+      if (error || data !== 'OK') {
+        if (error) console.error('Supabase DB 삭제 오류:', error);
+        alert(`⚠️ ${describeAuthResult(error ? null : (data as string))}`);
+        return;
       }
+      await fetchTeachersFromDB();
+    } catch (e) {
+      console.error('Supabase DB 삭제 오류:', e);
+      alert(`⚠️ ${describeAuthResult(null)}`);
     }
   };
 
   const handleResetPassword = async (id: string, name: string) => {
-    const updated = teachers.map((t) => (t.id === id ? { ...t, password: '1234' } : t));
-    await syncTeachersToSupabase(updated);
-    alert(`🔑 ${name}(${id})의 비밀번호가 [1234]로 초기화되었습니다.`);
+    if (!confirm(`${name}(${id})의 비밀번호를 [1234]로 초기화하시겠습니까?`)) return;
+    const ok = await saveTeachersToDB([{ id, password: '1234' }]);
+    if (ok) alert(`🔑 ${name}(${id})의 비밀번호가 [1234]로 초기화되었습니다.`);
   };
 
   const filteredTeachers = teachers.filter(
@@ -295,7 +336,7 @@ export const TeacherManageTab: React.FC<TeacherManageTabProps> = () => {
     <div className="w-full h-full overflow-y-auto pb-20 p-2 md:p-4 max-w-7xl mx-auto">
       {/* 🎯 items-stretch 속성을 적용하여 두 카드가 높이를 완벽하게 대칭 유지하도록 설정 */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-stretch">
-        
+
         {/* 👑 1. 발급 영역 카드 (h-full 및 flex flex-col justify-between 적용) */}
         <div className="bg-white border border-slate-200 rounded-3xl p-4 shadow-sm flex flex-col justify-between h-full space-y-4">
           <div className="space-y-4">
@@ -325,18 +366,16 @@ export const TeacherManageTab: React.FC<TeacherManageTabProps> = () => {
                 <button
                   type="button"
                   onClick={() => setSubMode('single')}
-                  className={`flex-1 sm:flex-none px-3 py-1 rounded-lg text-xs font-bold transition-all whitespace-nowrap ${
-                    subMode === 'single' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-900'
-                  }`}
+                  className={`flex-1 sm:flex-none px-3 py-1 rounded-lg text-xs font-bold transition-all whitespace-nowrap ${subMode === 'single' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-900'
+                    }`}
                 >
                   ➕ 개별 발급
                 </button>
                 <button
                   type="button"
                   onClick={() => setSubMode('batch')}
-                  className={`flex-1 sm:flex-none px-3 py-1 rounded-lg text-xs font-bold transition-all whitespace-nowrap ${
-                    subMode === 'batch' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-900'
-                  }`}
+                  className={`flex-1 sm:flex-none px-3 py-1 rounded-lg text-xs font-bold transition-all whitespace-nowrap ${subMode === 'batch' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500 hover:text-slate-900'
+                    }`}
                 >
                   📑 일괄 업로드
                 </button>
@@ -490,9 +529,8 @@ export const TeacherManageTab: React.FC<TeacherManageTabProps> = () => {
                         <div
                           key={t.id}
                           onDoubleClick={() => handleDoubleClick(t)}
-                          className={`p-2.5 flex items-center justify-between text-xs transition-all cursor-pointer select-none ${
-                            isEditing ? 'bg-amber-50/80 border-y border-amber-300' : 'bg-white hover:bg-slate-50'
-                          }`}
+                          className={`p-2.5 flex items-center justify-between text-xs transition-all cursor-pointer select-none ${isEditing ? 'bg-amber-50/80 border-y border-amber-300' : 'bg-white hover:bg-slate-50'
+                            }`}
                         >
                           <div className="w-1/4 pr-2">
                             {isEditing ? (
@@ -526,22 +564,21 @@ export const TeacherManageTab: React.FC<TeacherManageTabProps> = () => {
                               </div>
                             ) : (
                               <span
-                                className={`text-[9px] font-bold px-1.5 py-0.5 rounded inline-block mt-0.5 whitespace-nowrap ${
-                                  t.role === 'admin'
+                                className={`text-[9px] font-bold px-1.5 py-0.5 rounded inline-block mt-0.5 whitespace-nowrap ${t.role === 'admin'
                                     ? 'bg-purple-100 text-purple-700'
                                     : t.role === 'principal'
-                                    ? 'bg-indigo-100 text-indigo-700'
-                                    : t.role === 'vice_principal'
-                                    ? 'bg-blue-100 text-blue-700'
-                                    : t.role === 'manager'
-                                    ? 'bg-emerald-100 text-emerald-700'
-                                    : 'bg-slate-100 text-slate-600'
-                                }`}
+                                      ? 'bg-indigo-100 text-indigo-700'
+                                      : t.role === 'vice_principal'
+                                        ? 'bg-blue-100 text-blue-700'
+                                        : t.role === 'manager'
+                                          ? 'bg-emerald-100 text-emerald-700'
+                                          : 'bg-slate-100 text-slate-600'
+                                  }`}
                               >
-                                {t.role === 'admin' ? '관리자' : 
-                                 t.role === 'principal' ? '교장' : 
-                                 t.role === 'vice_principal' ? '교감' : 
-                                 t.role === 'manager' ? '인성인권부' : '일반교사'}
+                                {t.role === 'admin' ? '관리자' :
+                                  t.role === 'principal' ? '교장' :
+                                    t.role === 'vice_principal' ? '교감' :
+                                      t.role === 'manager' ? '인성인권부' : '일반교사'}
                               </span>
                             )}
                           </div>
@@ -556,11 +593,10 @@ export const TeacherManageTab: React.FC<TeacherManageTabProps> = () => {
                               />
                             ) : (
                               <span
-                                className={`font-bold px-2 py-0.5 rounded-lg text-xs whitespace-nowrap ${
-                                  t.gradeClass && t.gradeClass !== '비담임'
+                                className={`font-bold px-2 py-0.5 rounded-lg text-xs whitespace-nowrap ${t.gradeClass && t.gradeClass !== '비담임'
                                     ? 'bg-blue-50 text-blue-700 border border-blue-200'
                                     : 'text-slate-400'
-                                }`}
+                                  }`}
                               >
                                 {t.gradeClass || '비담임'}
                               </span>

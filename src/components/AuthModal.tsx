@@ -1,13 +1,17 @@
 import React, { useState } from 'react';
 import { supabase } from '../lib/supabase';
 import type { TeacherRole, SchoolBranding } from '../types';
+import { saveTeacherSession, scrubCachedTeacherPasswords } from '../lib/teacherSession';
 
 export interface TeacherAccount {
   id: string;
   name: string;
+  /** @deprecated 보안 강화로 더 이상 브라우저에 비밀번호를 보관하지 않습니다. */
   password?: string;
   role: TeacherRole;
   gradeClass?: string;
+  /** 로그인 시 DB에서 발급한 세션 토큰 */
+  sessionToken?: string;
 }
 
 export interface AuthModalProps {
@@ -18,20 +22,11 @@ export interface AuthModalProps {
   schoolBranding?: SchoolBranding;
 }
 
-const LOCAL_STORAGE_KEY = 'SCHOOL_GUIDANCE_TEACHERS_DATA_V1';
-
-const DEFAULT_TEACHERS: TeacherAccount[] = [
-  { id: 'admin', name: '관리자 교사', password: 'admin', role: 'admin', gradeClass: '비담임' },
-  { id: 'principal', name: '교장 선생님', password: '1234', role: 'principal', gradeClass: '비담임' },
-  { id: 'vice_principal', name: '교감 선생님', password: '1234', role: 'vice_principal', gradeClass: '비담임' },
-  { id: 'manager', name: '인성부 교사', password: 'manager', role: 'manager', gradeClass: '비담임' },
-  { id: 'teacher1', name: '김철수 선생님', password: '1234', role: 'teacher', gradeClass: '1학년 1반' },
-  { id: 'teacher2', name: '이영희 선생님', password: '1234', role: 'teacher', gradeClass: '1학년 2반' },
-];
+// 예전 버전이 브라우저에 남긴 교사 비밀번호 캐시 정리 (앱 시작 시 1회)
+scrubCachedTeacherPasswords();
 
 export const AuthModal: React.FC<AuthModalProps> = ({
   isOpen,
-  teachers,
   onLoginSuccess,
   schoolBranding,
 }) => {
@@ -66,43 +61,38 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
     setIsLoading(true);
 
-    let activeTeachers: TeacherAccount[] = teachers;
-
+    // 🔐 비밀번호 확인은 DB 함수(teacher_login)가 처리 → 브라우저는 비밀번호를 받지 않음
+    let foundTeacher: TeacherAccount;
     try {
-      const { data, error } = await supabase.from('teachers').select('*');
-      if (!error && data && data.length > 0) {
-        activeTeachers = data.map((t: any) => ({
-          id: t.id,
-          name: t.name,
-          password: t.password || '1234',
-          role: (t.role as TeacherRole) || 'teacher',
-          gradeClass: t.grade_class || '비담임',
-        }));
-      } else {
-        const saved = localStorage.getItem(LOCAL_STORAGE_KEY);
-        if (saved) {
-          const parsed = JSON.parse(saved);
-          if (Array.isArray(parsed) && parsed.length > 0) activeTeachers = parsed;
-        }
+      const { data, error } = await supabase.rpc('teacher_login', {
+        p_id: teacherId.trim(),
+        p_password: password.trim(),
+      });
+
+      if (error) {
+        console.error('로그인 요청 오류:', error);
+        setErrorMessage('서버에 연결하지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.');
+        setIsLoading(false);
+        return;
       }
+
+      if (!data) {
+        setErrorMessage('아이디 또는 비밀번호가 올바르지 않습니다.');
+        setIsLoading(false);
+        return;
+      }
+
+      const t = data as { id: string; name: string; role: string; grade_class?: string; token: string };
+      foundTeacher = {
+        id: t.id,
+        name: t.name,
+        role: (t.role as TeacherRole) || 'teacher',
+        gradeClass: t.grade_class || '비담임',
+        sessionToken: t.token,
+      };
     } catch (err) {
-      console.error('교사 데이터 로드 실패:', err);
-      activeTeachers = DEFAULT_TEACHERS;
-    }
-
-    const foundTeacher = activeTeachers.find(
-      (t) => t.id.toLowerCase() === teacherId.trim().toLowerCase()
-    );
-
-    if (!foundTeacher) {
-      setErrorMessage('존재하지 않는 교사 ID입니다.');
-      setIsLoading(false);
-      return;
-    }
-
-    const validPassword = foundTeacher.password || '1234';
-    if (password.trim() !== validPassword) {
-      setErrorMessage('비밀번호가 올바르지 않습니다.');
+      console.error('로그인 처리 오류:', err);
+      setErrorMessage('서버에 연결하지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.');
       setIsLoading(false);
       return;
     }
@@ -171,7 +161,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       }
     }
 
-    // 검증 성공 시 로그인 승인
+    // 검증 성공 시 로그인 승인 (세션 토큰 저장 → 관리자 작업·비밀번호 변경에 사용)
+    if (foundTeacher.sessionToken) {
+      saveTeacherSession(foundTeacher.id, foundTeacher.sessionToken);
+    }
     onLoginSuccess(foundTeacher);
     setTeacherId('');
     setPassword('');
@@ -183,14 +176,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   return (
     <div className="fixed inset-0 bg-slate-950 z-50 flex items-center justify-center p-4">
       <div className="bg-white border border-slate-200 rounded-3xl p-8 shadow-2xl max-w-sm w-full space-y-6 animate-in fade-in zoom-in-95 duration-200">
-        
+
         <div className="text-center space-y-2 pt-1 flex flex-col items-center">
           <div
-            className={`w-14 h-14 flex items-center justify-center text-3xl transition-all ${
-              isTransparent
+            className={`w-14 h-14 flex items-center justify-center text-3xl transition-all ${isTransparent
                 ? 'bg-transparent border-none shadow-none p-0'
                 : 'rounded-2xl border border-slate-200/60 shadow-sm p-1'
-            }`}
+              }`}
             style={{
               backgroundColor: isTransparent ? 'transparent' : schoolBranding?.logoBgColor,
             }}
@@ -251,11 +243,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           <button
             type="submit"
             disabled={isLoading}
-            className={`w-full font-bold py-3.5 rounded-xl text-xs transition-all shadow-md mt-1 flex items-center justify-center gap-2 ${
-              isLoading
+            className={`w-full font-bold py-3.5 rounded-xl text-xs transition-all shadow-md mt-1 flex items-center justify-center gap-2 ${isLoading
                 ? 'bg-slate-700 text-slate-300 cursor-wait'
                 : 'bg-slate-900 hover:bg-slate-800 text-white cursor-pointer active:scale-98'
-            }`}
+              }`}
           >
             {isLoading ? (
               <>
