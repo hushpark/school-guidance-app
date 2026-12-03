@@ -26,3 +26,4 @@ dist-ssr
 release/
 *.exe
 cloudflared.exe
+supabase_backup_*/
